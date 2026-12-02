@@ -52,6 +52,11 @@ MCP_URL = f"http://{MCP_HOST}:{MCP_PORT}/mcp"
 DASH_HOST = "127.0.0.1"
 DASH_PORT = _int("UW_DASH_PORT", 5000)
 
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL",
+    "postgresql://postgres:postgres@127.0.0.1:5432/underwriting_db",
+)
+
 ALLOWED_ORIGINS = [
     o.strip()
     for o in os.environ.get(

@@ -8,9 +8,9 @@ from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import IsolationForest
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
-    roc_auc_score,
     average_precision_score,
-    classification_report
+    classification_report,
+    roc_auc_score,
 )
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
@@ -33,7 +33,7 @@ NUMERIC_COLUMNS = [
     "DAYS_ID_PUBLISH",
     "CNT_CHILDREN",
     "CNT_FAM_MEMBERS",
-    "HOUR_APPR_PROCESS_START"
+    "HOUR_APPR_PROCESS_START",
 ]
 
 CATEGORICAL_COLUMNS = [
@@ -53,8 +53,12 @@ ANOMALY_COLUMNS = [
     "AMT_ANNUITY",
     "AMT_GOODS_PRICE",
     "DAYS_EMPLOYED",
-    "DAYS_REGISTRATION"
+    "DAYS_REGISTRATION",
 ]
+
+
+def _to_dense(matrix) -> np.ndarray:
+    return matrix.toarray() if hasattr(matrix, "toarray") else np.asarray(matrix)
 
 
 def train_and_save():
@@ -72,75 +76,42 @@ def train_and_save():
     df = pd.read_csv(dataset_path)
 
     required_columns = FEATURE_COLUMNS + ["TARGET"]
-
-    missing_columns = [
-        column for column in required_columns
-        if column not in df.columns
-    ]
-
+    missing_columns = [col for col in required_columns if col not in df.columns]
     if missing_columns:
         raise ValueError(
-            "Home Credit dataset is missing columns: "
-            + ", ".join(missing_columns)
+            "Home Credit dataset is missing columns: " + ", ".join(missing_columns)
         )
 
     if "SK_ID_CURR" not in df.columns:
         raise ValueError("SK_ID_CURR column is missing.")
 
     df = df.copy()
-
-    df["TARGET"] = pd.to_numeric(
-        df["TARGET"],
-        errors="coerce"
-    )
-
+    df["TARGET"] = pd.to_numeric(df["TARGET"], errors="coerce")
     df = df.dropna(subset=["TARGET"])
 
     if not df["TARGET"].isin([0, 1]).all():
         raise ValueError("TARGET must contain only 0 and 1.")
 
-    df["DAYS_EMPLOYED"] = pd.to_numeric(
-        df["DAYS_EMPLOYED"],
-        errors="coerce"
-    )
-
-    df.loc[
-        df["DAYS_EMPLOYED"] == 365243,
-        "DAYS_EMPLOYED"
-    ] = np.nan
+    df["DAYS_EMPLOYED"] = pd.to_numeric(df["DAYS_EMPLOYED"], errors="coerce")
+    df.loc[df["DAYS_EMPLOYED"] == 365243, "DAYS_EMPLOYED"] = np.nan
 
     for column in NUMERIC_COLUMNS:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce"
-        )
+        df[column] = pd.to_numeric(df[column], errors="coerce")
 
     for column in CATEGORICAL_COLUMNS:
         df[column] = df[column].astype(object)
-        df[column] = df[column].where(
-            df[column].notna(),
-            np.nan
-        )
+        df[column] = df[column].where(df[column].notna(), np.nan)
 
-    df[FEATURE_COLUMNS] = df[FEATURE_COLUMNS].replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
+    df[FEATURE_COLUMNS] = df[FEATURE_COLUMNS].replace([np.inf, -np.inf], np.nan)
 
     X = df[FEATURE_COLUMNS].copy()
     y = df["TARGET"].astype(int)
 
     class_counts = y.value_counts()
-
     if len(class_counts) != 2:
-        raise ValueError(
-            "Training requires both default and non-default records."
-        )
-
+        raise ValueError("Training requires both default and non-default records.")
     if class_counts.min() < 2:
-        raise ValueError(
-            "Not enough examples in the minority class for stratified training."
-        )
+        raise ValueError("Not enough examples in the minority class for stratified training.")
 
     print("\nDataset distribution:")
     print(y.value_counts().sort_index())
@@ -150,62 +121,42 @@ def train_and_save():
         y,
         test_size=0.20,
         random_state=42,
-        stratify=y
+        stratify=y,
     )
 
     numeric_transformer = Pipeline(
         steps=[
-            ("imputer", SimpleImputer(strategy="median"))
+            ("imputer", SimpleImputer(strategy="median")),
         ]
     )
 
     categorical_transformer = Pipeline(
         steps=[
-            (
-                "imputer",
-                SimpleImputer(
-                    strategy="constant",
-                    fill_value="Unknown"
-                )
-            ),
+            ("imputer", SimpleImputer(strategy="constant", fill_value="Unknown")),
             (
                 "encoder",
-                OneHotEncoder(
-                    handle_unknown="ignore",
-                    sparse_output=True
-                )
-            )
+                OneHotEncoder(handle_unknown="ignore", sparse_output=True),
+            ),
         ]
     )
 
     preprocessor = ColumnTransformer(
         transformers=[
-            (
-                "numeric",
-                numeric_transformer,
-                NUMERIC_COLUMNS
-            ),
-            (
-                "categorical",
-                categorical_transformer,
-                CATEGORICAL_COLUMNS
-            )
+            ("numeric", numeric_transformer, NUMERIC_COLUMNS),
+            ("categorical", categorical_transformer, CATEGORICAL_COLUMNS),
         ],
-        remainder="drop"
+        remainder="drop",
     )
 
     print("\nPreprocessing training features...")
-
     X_train_transformed = preprocessor.fit_transform(X_train)
     X_test_transformed = preprocessor.transform(X_test)
 
     negative_count = int((y_train == 0).sum())
     positive_count = int((y_train == 1).sum())
-
     scale_pos_weight = negative_count / positive_count
 
     print("Training XGBoost model...")
-
     xgb_model = XGBClassifier(
         n_estimators=300,
         max_depth=5,
@@ -217,88 +168,58 @@ def train_and_save():
         eval_metric="aucpr",
         objective="binary:logistic",
         tree_method="hist",
-        n_jobs=-1
+        n_jobs=-1,
     )
 
-    xgb_model.fit(
-        X_train_transformed,
-        y_train
-    )
+    xgb_model.fit(X_train_transformed, y_train)
 
-    y_probabilities = xgb_model.predict_proba(
-        X_test_transformed
-    )[:, 1]
-
+    y_probabilities = xgb_model.predict_proba(X_test_transformed)[:, 1]
     y_predictions = (y_probabilities >= 0.45).astype(int)
 
     print("\nModel Evaluation")
     print("-" * 50)
-
-    print(
-        "ROC-AUC:",
-        round(
-            roc_auc_score(y_test, y_probabilities),
-            4
-        )
-    )
-
-    print(
-        "PR-AUC:",
-        round(
-            average_precision_score(y_test, y_probabilities),
-            4
-        )
-    )
-
+    print("ROC-AUC:", round(roc_auc_score(y_test, y_probabilities), 4))
+    print("PR-AUC:", round(average_precision_score(y_test, y_probabilities), 4))
     print("\nClassification Report:")
-
     print(
         classification_report(
             y_test,
             y_predictions,
             labels=[0, 1],
             target_names=["Non-Default", "Default"],
-            zero_division=0
+            zero_division=0,
         )
     )
 
     print("Training Isolation Forest...")
-
-    anomaly_preprocessor = SimpleImputer(
-        strategy="median"
-    )
-
-    X_anomaly_train = anomaly_preprocessor.fit_transform(
-        X_train[ANOMALY_COLUMNS]
-    )
+    anomaly_preprocessor = SimpleImputer(strategy="median")
+    X_anomaly_train = anomaly_preprocessor.fit_transform(X_train[ANOMALY_COLUMNS])
 
     isolation_forest = IsolationForest(
         n_estimators=150,
         contamination=0.05,
         random_state=42,
-        n_jobs=-1
+        n_jobs=-1,
     )
-
     isolation_forest.fit(X_anomaly_train)
 
     isolation_pipeline = Pipeline(
         steps=[
             ("imputer", anomaly_preprocessor),
-            ("isolation_forest", isolation_forest)
+            ("isolation_forest", isolation_forest),
         ]
     )
 
-    print("Creating SHAP explainer...")
-
-    explainer = shap.TreeExplainer(xgb_model)
-
+    print("Creating SHAP explainer on transformed feature space...")
     transformed_feature_names = preprocessor.get_feature_names_out().tolist()
+    shap_background = _to_dense(X_train_transformed[: min(500, X_train_transformed.shape[0])])
+    explainer = shap.TreeExplainer(xgb_model, data=shap_background)
 
     artifacts = {
         "model": Pipeline(
             steps=[
                 ("preprocessor", preprocessor),
-                ("classifier", xgb_model)
+                ("classifier", xgb_model),
             ]
         ),
         "isolation_forest": isolation_pipeline,
@@ -308,35 +229,23 @@ def train_and_save():
         "transformed_feature_names": transformed_feature_names,
         "dataset_name": "Home Credit Default Risk",
         "target_column": "TARGET",
-        "decision_threshold": 0.45
+        "decision_threshold": 0.45,
     }
 
-    artifact_directory = os.path.dirname(
-        os.path.abspath(config.ARTIFACT_PATH)
-    )
-
-    os.makedirs(
-        artifact_directory,
-        exist_ok=True
-    )
+    artifact_directory = os.path.dirname(os.path.abspath(config.ARTIFACT_PATH))
+    os.makedirs(artifact_directory, exist_ok=True)
 
     temporary_path = config.ARTIFACT_PATH + ".tmp"
 
     try:
-        joblib.dump(
-            artifacts,
-            temporary_path
-        )
+        joblib.dump(artifacts, temporary_path)
 
         try:
             os.chmod(temporary_path, 0o600)
         except OSError:
             pass
 
-        os.replace(
-            temporary_path,
-            config.ARTIFACT_PATH
-        )
+        os.replace(temporary_path, config.ARTIFACT_PATH)
 
         try:
             os.chmod(config.ARTIFACT_PATH, 0o600)
