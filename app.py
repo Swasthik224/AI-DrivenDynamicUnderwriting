@@ -8,12 +8,13 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import httpx
+import numpy as np
 import pandas as pd
 import uvicorn
-from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -32,6 +33,10 @@ from db import (
     verify_log_pg,
 )
 from debate_agents import run_adversarial_debate
+from governance_engine import (
+    run_regulatory_simulation,
+    run_self_correcting_fairness_and_drift,
+)
 from nl_policy import compile_natural_language_policy, evaluate_compiled_policy
 from pipeline import engine
 from receipts import generate_decision_receipt, verify_decision_receipt
@@ -48,6 +53,7 @@ MAX_BATCH_CSV_BYTES = 50 * 1024 * 1024
 
 _TEST_DF_CACHE: Optional[pd.DataFrame] = None
 _TEST_DF_MTIME: float = 0.0
+_TRAIN_DF_CACHE: Optional[pd.DataFrame] = None
 
 USERS = {
     "officer": {
@@ -122,6 +128,26 @@ class EvaluatePolicyRequest(BaseModel):
     context: Dict[str, Any] = Field(default_factory=dict)
 
 
+class CounterfactualRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    applicant_data: Optional[Dict[str, Any]] = None
+    target_score: float = Field(default=60.0, ge=0.0, le=100.0)
+    max_foir: float = Field(default=0.55, gt=0.0, le=2.0)
+
+
+class RegulatorySimRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    applicant_data: Optional[Dict[str, Any]] = None
+    rate_shock_bps: int = Field(default=200, ge=0, le=2000)
+    max_stressed_foir: float = Field(default=0.60, gt=0.0, le=2.0)
+
+
+class SelfCorrectFairnessRequest(BaseModel):
+    sample_rows: int = Field(default=5000, ge=100, le=50000)
+    base_threshold: float = Field(default=60.0, ge=0.0, le=100.0)
+    target_di_ratio: float = Field(default=0.80, gt=0.0, le=2.0)
+
+
 class FullApplicantSchema(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -136,6 +162,7 @@ class FullApplicantSchema(BaseModel):
     DAYS_EMPLOYED: Optional[float] = None
     DAYS_REGISTRATION: Optional[float] = None
     DAYS_ID_PUBLISH: Optional[float] = None
+    DAYS_BIRTH: Optional[float] = None
     CNT_CHILDREN: Optional[float] = Field(default=None, ge=0)
     CNT_FAM_MEMBERS: Optional[float] = Field(default=None, ge=0)
     HOUR_APPR_PROCESS_START: Optional[float] = Field(default=None, ge=0, le=23)
@@ -232,6 +259,17 @@ def get_cached_test_df(max_rows: Optional[int] = None) -> pd.DataFrame:
     return _TEST_DF_CACHE
 
 
+def _get_optional_train_df(nrows: int = 10000) -> Optional[pd.DataFrame]:
+    global _TRAIN_DF_CACHE
+    train_path = getattr(config, "HOME_CREDIT_TRAIN_PATH", "")
+    if _TRAIN_DF_CACHE is None and train_path and os.path.exists(train_path):
+        try:
+            _TRAIN_DF_CACHE = pd.read_csv(train_path, nrows=nrows)
+        except Exception:
+            _TRAIN_DF_CACHE = None
+    return _TRAIN_DF_CACHE
+
+
 def _mcp_headers() -> dict:
     return {"Authorization": f"Bearer {MCP_TOKEN}"}
 
@@ -304,6 +342,11 @@ def _score_row_for_counterfactuals(row: Dict[str, Any]) -> Dict[str, Any]:
         "is_anomaly": is_anomaly,
         "decision": eval_out.get("decision_res", {}).get("decision"),
     }
+
+
+def _score_df_for_fairness(df: pd.DataFrame) -> np.ndarray:
+    batch_res = engine.evaluate_batch_df(df)
+    return np.array([float(r.get("credit_risk_score", 0.0)) for r in batch_res], dtype=float)
 
 
 @asynccontextmanager
@@ -601,16 +644,71 @@ def api_verify_receipt(payload: ReceiptVerifyRequest = Body(...)):
 
 @app.post("/api/v1/counterfactuals")
 def api_counterfactuals(
-    applicant_data: dict = Body(...),
+    req: CounterfactualRequest = Body(...),
     claims: dict = Depends(require_permission("underwrite")),
 ):
     engine.ensure_loaded()
+    raw = req.model_dump(exclude={"applicant_data", "target_score", "max_foir"}, exclude_none=True)
+    if isinstance(req.applicant_data, dict):
+        merged = dict(req.applicant_data)
+        merged.update(raw)
+        applicant_row = merged
+    else:
+        applicant_row = raw
+
     return generate_constraint_aware_counterfactuals(
-        applicant_row=applicant_data,
+        applicant_row=applicant_row,
         score_fn=_score_row_for_counterfactuals,
-        target_score=60.0,
-        max_foir=0.55,
+        target_score=req.target_score,
+        max_foir=req.max_foir,
     )
+
+
+@app.post("/api/v1/regulatory-sim")
+def api_regulatory_sim(
+    req: RegulatorySimRequest = Body(...),
+    claims: dict = Depends(require_permission("underwrite")),
+):
+    raw = req.model_dump(
+        exclude={"applicant_data", "rate_shock_bps", "max_stressed_foir"}, exclude_none=True
+    )
+    if isinstance(req.applicant_data, dict):
+        payload = dict(req.applicant_data)
+        payload.update(raw)
+    else:
+        payload = raw
+
+    consent_given = bool(payload.get("consent_given", True))
+    c_res = engine.consent_agent.verify_consent(consent_given, str(payload.get("applicant_id", "UNKNOWN")))
+    if not c_res["verified"]:
+        raise HTTPException(status_code=403, detail=c_res["message"])
+
+    engine.ensure_loaded()
+    eval_out = engine.evaluate_single(payload, consent_given)
+    decision_res = eval_out.get("decision_res", {})
+    risk_res = eval_out.get("risk_res", {})
+    shap_drivers = eval_out.get("shap_drivers") or []
+
+    receipt = generate_decision_receipt(
+        applicant_id=str(payload.get("applicant_id", "UNKNOWN")),
+        decision=str(decision_res.get("decision", "UNKNOWN")),
+        credit_risk_score=float(risk_res.get("credit_risk_score", 0.0)),
+        risk_tier=str(risk_res.get("risk_tier", "UNKNOWN")),
+        top_reasons=shap_drivers[:3] if isinstance(shap_drivers, list) else [],
+        consent_verified=bool(c_res["verified"]),
+        ledger_hash=_get_latest_ledger_hash(),
+        secret_key=ARTIFACT_SECRET,
+    )
+
+    sim_result = run_regulatory_simulation(
+        applicant_data=payload,
+        evaluation_output=eval_out,
+        rate_shock_bps=req.rate_shock_bps,
+        max_stressed_foir=req.max_stressed_foir,
+        has_verifiable_receipt=bool(receipt and receipt.get("signature")),
+    )
+    sim_result["decision_receipt"] = receipt
+    return sim_result
 
 
 @app.get("/api/v1/review-queue")
@@ -689,15 +787,41 @@ def ledger_verify(claims: dict = Depends(require_permission("view_history"))):
 
 
 @app.get("/api/v1/fairness-audit")
-def audit_fairness(claims: dict = Depends(require_permission("fairness_audit"))):
+def audit_fairness(
+    max_rows: int = Query(default=5000, ge=100, le=50000),
+    claims: dict = Depends(require_permission("fairness_audit")),
+):
     try:
-        df = get_cached_test_df(max_rows=5000)
+        df = get_cached_test_df(max_rows=max_rows)
     except FileNotFoundError:
         raise HTTPException(
             status_code=404, detail="Home Credit application_test.csv not found."
         )
     engine.ensure_loaded()
     return engine.fairness_agent.audit_home_credit(df)
+
+
+@app.post("/api/v1/admin/self-correct-fairness")
+def api_self_correct_fairness(
+    req: SelfCorrectFairnessRequest = Body(default=SelfCorrectFairnessRequest()),
+    claims: dict = Depends(require_permission("fairness_audit")),
+):
+    try:
+        test_df = get_cached_test_df(max_rows=req.sample_rows)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=404, detail="Home Credit application_test.csv not found."
+        )
+    engine.ensure_loaded()
+    scores = _score_df_for_fairness(test_df)
+    train_df = _get_optional_train_df()
+    return run_self_correcting_fairness_and_drift(
+        test_df=test_df,
+        scores=scores,
+        train_df=train_df,
+        base_threshold=req.base_threshold,
+        target_di_ratio=req.target_di_ratio,
+    )
 
 
 @app.post("/api/v1/admin/retrain")
