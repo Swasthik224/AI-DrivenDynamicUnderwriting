@@ -1,0 +1,10 @@
+{
+  "roc_auc": 0.6821,
+  "pr_auc": 0.1721,
+  "decision_threshold": 0.5985,
+  "n_train": 246008,
+  "n_test": 61503,
+  "n_features_raw": 22,
+  "n_features_transformed": 46,
+  "best_iteration": 305
+}
